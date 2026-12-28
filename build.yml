@@ -1,0 +1,159 @@
+# 手机音乐桥：把这个文件放到 GitHub 仓库的 .github/workflows/build.yml，Actions 会自动打包 APK
+name: build-apk
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: write project
+        run: |
+          mkdir -p app/src/main/java/com/weather/musicbridge
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.weather.musicbridge'
+              compileSdk 34
+              defaultConfig { applicationId 'com.weather.musicbridge'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="音乐桥">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Listener" android:exported="true"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/weather/musicbridge/MainActivity.java <<'EOF'
+          package com.weather.musicbridge;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 96, 48, 48);
+                  TextView text = new TextView(this);
+                  text.setText("1. 点下面按钮，打开“音乐桥”的通知使用权\n2. 播放音乐\n3. 浏览器打开 http://127.0.0.1:9863/now 看到歌名就成功了");
+                  text.setTextSize(16);
+                  Button open = new Button(this);
+                  open.setText("打开通知使用权设置");
+                  open.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+                  box.addView(text);
+                  box.addView(open);
+                  setContentView(box);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/weather/musicbridge/Listener.java <<'EOF'
+          package com.weather.musicbridge;
+          import android.content.ComponentName;
+          import android.media.MediaMetadata;
+          import android.media.session.*;
+          import android.os.SystemClock;
+          import android.service.notification.NotificationListenerService;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.List;
+          import org.json.JSONObject;
+          public class Listener extends NotificationListenerService {
+              private ServerSocket server;
+              @Override public void onListenerConnected() { start(); }
+              @Override public void onListenerDisconnected() { stop(); }
+              @Override public void onDestroy() { stop(); super.onDestroy(); }
+              private synchronized void start() {
+                  if (server != null) return;
+                  try {
+                      ServerSocket s = new ServerSocket();
+                      s.setReuseAddress(true);
+                      // 只听本机，别的设备连不进来
+                      s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 9863));
+                      server = s;
+                      new Thread(() -> {
+                          while (!s.isClosed()) {
+                              try (Socket c = s.accept()) { handle(c); } catch (Exception ignored) { }
+                          }
+                      }).start();
+                  } catch (IOException ignored) { }
+              }
+              private synchronized void stop() {
+                  try { if (server != null) server.close(); } catch (IOException ignored) { }
+                  server = null;
+              }
+              private void handle(Socket c) throws Exception {
+                  c.setSoTimeout(2000);
+                  BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+                  String first = in.readLine(), line;
+                  boolean fromWebPage = false;
+                  while ((line = in.readLine()) != null && !line.isEmpty())
+                      if (line.toLowerCase().startsWith("origin:")) fromWebPage = true;
+                  if (first == null || fromWebPage) return;
+                  String path = first.split(" ")[1];
+                  MediaController m = current();
+                  if (m != null) {
+                      MediaController.TransportControls t = m.getTransportControls();
+                      PlaybackState st = m.getPlaybackState();
+                      if (path.equals("/toggle")) {
+                          if (st != null && st.getState() == PlaybackState.STATE_PLAYING) t.pause(); else t.play();
+                      } else if (path.equals("/next")) t.skipToNext();
+                      else if (path.equals("/prev")) t.skipToPrevious();
+                  }
+                  byte[] body = now(m).toString().getBytes(StandardCharsets.UTF_8);
+                  OutputStream out = c.getOutputStream();
+                  out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+                          + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                  out.write(body);
+                  out.flush();
+              }
+              private MediaController current() {
+                  MediaSessionManager manager = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+                  List<MediaController> all = manager.getActiveSessions(new ComponentName(this, Listener.class));
+                  for (MediaController m : all) {
+                      PlaybackState st = m.getPlaybackState();
+                      if (st != null && st.getState() == PlaybackState.STATE_PLAYING) return m;
+                  }
+                  return all.isEmpty() ? null : all.get(0);
+              }
+              private JSONObject now(MediaController m) throws Exception {
+                  JSONObject o = new JSONObject();
+                  MediaMetadata d = m == null ? null : m.getMetadata();
+                  PlaybackState st = m == null ? null : m.getPlaybackState();
+                  if (d == null || st == null) return o.put("title", "");
+                  boolean playing = st.getState() == PlaybackState.STATE_PLAYING;
+                  long position = st.getPosition();
+                  if (playing) position += (long) ((SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime()) * st.getPlaybackSpeed());
+                  String title = d.getString(MediaMetadata.METADATA_KEY_TITLE);
+                  String artist = d.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                  return o.put("title", title == null ? "" : title).put("artist", artist == null ? "" : artist)
+                          .put("position", position / 1000.0)
+                          .put("duration", d.getLong(MediaMetadata.METADATA_KEY_DURATION) / 1000.0)
+                          .put("playing", playing);
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: musicbridge-apk, path: app/build/outputs/apk/debug/app-debug.apk}
